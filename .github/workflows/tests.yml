@@ -1,0 +1,31 @@
+
+name: Unit Tests
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - digi-security
+      - digi-stability
+  pull_request:
+    branches:
+      - digi-security
+      - digi-stability
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Swift version
+        run: swift --version
+
+      - name: Run FrameDecoder tests
+        run: swift test --filter FrameDecoderTests
