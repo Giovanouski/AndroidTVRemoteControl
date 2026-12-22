@@ -118,7 +118,7 @@ public class PairingManager {
     
     public func sendSecret(_ code: String) {
         // Set the code for secret transmission
-        logger?.debugLog("code: " + code)
+        logger?.debugLog("Sending pairing secret")
         self.code = code
         let secret: [UInt8]
         switch cryptoManager.getEncodedCert(code) {
@@ -179,7 +179,6 @@ public class PairingManager {
                 return
             }
             
-            self.logger?.debugLog(self.logPrefix + "recived: \(Array(data))")
             
             switch self.pairingState {
             case .pairingRequestSent:
@@ -249,11 +248,11 @@ public class PairingManager {
                 return
             case .secretSent:
                 let secretResponse = PairingNetwork.SecretResponse(data: data, code: code)
-                if secretResponse.isSuccess {
-                    self.pairingState = .successPaired
-                }
-                
-                self.pairingState = secretResponse.isSuccess ? .successPaired : .error(.secretNotSuccess(data))
+
+                self.pairingState = secretResponse.isSuccess
+                    ? .successPaired
+                    : .error(.secretNotSuccess(data))
+
                 self.disconnect()
             default:
                 return
@@ -266,7 +265,6 @@ public class PairingManager {
     }
     
     private func send(_ data: Data, _ nextData: Data? = nil) {
-        logger?.debugLog(logPrefix + "Sending data: \(Array(data))")
         connection?.send(content: data, completion: .contentProcessed({ [weak self] (error) in
             guard let `self` = self else {
                 return
