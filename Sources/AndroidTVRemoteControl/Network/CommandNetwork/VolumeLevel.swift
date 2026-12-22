@@ -71,7 +71,8 @@ struct VolumeLevel {
         
         let modelNameSize = Int(data[modelNameSizeIndex])
         
-        guard modelNameSizeIndex + modelNameSize < data.count else {
+        guard modelNameSize > 0,
+              modelNameSizeIndex + modelNameSize < data.count else {
             return nil
         }
         

@@ -1,6 +1,6 @@
+
 //
 //  RemoteManager.swift
-//  
 //
 //  Created by Roman Odyshew on 15.10.2023.
 //
@@ -9,255 +9,420 @@ import Foundation
 import Network
 
 public class RemoteManager {
+
     private let stateQueue = DispatchQueue(label: "remote.state")
     private let remoteQueue = DispatchQueue(label: "remote.connect")
     private let receiveQueue = DispatchQueue(label: "remote.receive")
-    
+
     private var connection: NWConnection?
     private let tlsManager: TLSManager
-    
-    private var data = Data()
+    private let frameDecoder = FrameDecoder()
+
     private var secondConfigurationResponse = SecondConfigurationResponse()
-    
-    public var stateChanged: ((RemoteState)->())?
-    public var receiveData: ((Data?, Error?)->Void)?
+
+    public var stateChanged: ((RemoteState) -> Void)?
+    public var receiveData: ((Data?, Error?) -> Void)?
     public var deviceInfo: CommandNetwork.DeviceInfo
-    
+
     public var logger: Logger?
     private let logPrefix = "Remote: "
-    
+
     private var remoteState: RemoteState = .idle {
         didSet {
             let state = remoteState
-            
-            stateQueue.async {
+
+            stateQueue.async { [weak self] in
+                guard let self = self else { return }
+
                 switch state {
                 case .error(let error):
-                    self.logger?.errorLog(self.logPrefix + error.localizedDescription)
+                    self.logger?.errorLog(
+                        self.logPrefix + error.localizedDescription
+                    )
+
                 case .connected:
                     self.logger?.infoLog(self.logPrefix + "connected")
+
                 case .idle:
                     self.logger?.infoLog(self.logPrefix + "idle")
+
                 case .connectionSetUp:
                     self.logger?.infoLog(self.logPrefix + "connection set up")
+
                 case .connectionPrepairing:
                     self.logger?.infoLog(self.logPrefix + "connection preparing")
-                case .fisrtConfigMessageReceived(let info):
-                    self.logger?.infoLog(self.logPrefix + String(format: "fisrt configuration message has been received: %@ %@ %@ %@ %@", info.vendor, info.model, info.appName, info.appBuild, info.version))
+
+                case .fisrtConfigMessageReceived:
+                    self.logger?.infoLog(self.logPrefix + "configuration received")
+
                 case .firstConfigSent:
-                    self.logger?.infoLog(self.logPrefix + "fisrt configuration has been sent")
+                    self.logger?.infoLog(self.logPrefix + "first configuration sent")
+
                 case .secondConfigSent:
-                    self.logger?.infoLog(self.logPrefix + "second configuration has been sent")
-                case .paired(runningApp: let runningApp):
-                    self.logger?.infoLog(self.logPrefix + "paired, current running app: " + (runningApp ?? "Unknown"))
+                    self.logger?.infoLog(self.logPrefix + "second configuration sent")
+
+                case .paired:
+                    self.logger?.infoLog(self.logPrefix + "paired")
                 }
-                
+
                 self.stateChanged?(state)
             }
         }
     }
-    
-    public init(_ tlsManager: TLSManager, _ deviceInfo: CommandNetwork.DeviceInfo, _ logger: Logger? = nil) {
+
+    public init(
+        _ tlsManager: TLSManager,
+        _ deviceInfo: CommandNetwork.DeviceInfo,
+        _ logger: Logger? = nil
+    ) {
         self.tlsManager = tlsManager
         self.deviceInfo = deviceInfo
         self.logger = logger
     }
-    
+
+    // MARK: - Connection
+
     public func connect(_ host: String, timeout: Int = 60) {
-        if host.isEmpty {
-            logger?.errorLog(logPrefix + "host shouldn't be empty!")
+        remoteQueue.async { [weak self] in
+            self?.startConnection(host, timeout: timeout)
         }
-        
+    }
+
+    private func startConnection(_ host: String, timeout: Int) {
+
+        closeConnection()
+
+        let address = host.trimmingCharacters(
+            in: .whitespacesAndNewlines
+        )
+
+        guard !address.isEmpty else {
+            let error = NSError(
+                domain: "RemoteManager",
+                code: 1,
+                userInfo: [
+                    NSLocalizedDescriptionKey: "Host cannot be empty"
+                ]
+            )
+
+            remoteState = .error(.connectionFailed(error))
+            return
+        }
+
         let tlsParams: NWParameters
 
         switch tlsManager.getNWParams(remoteQueue, timeout: timeout) {
         case .Result(let params):
             tlsParams = params
+
         case .Error(let error):
             remoteState = .error(error)
             return
         }
-        
-        connection = NWConnection(
-            host: NWEndpoint.Host(host),
-            port: NWEndpoint.Port(integerLiteral: 6466),
-            using: tlsParams)
-        
-        connection?.stateUpdateHandler = handleConnectionState
-        logger?.infoLog(logPrefix + "connecting " + host + ":6466")
+
+        frameDecoder.reset()
         secondConfigurationResponse = SecondConfigurationResponse()
-        connection?.start(queue: remoteQueue)
+
+        let newConnection = NWConnection(
+            host: NWEndpoint.Host(address),
+            port: NWEndpoint.Port(integerLiteral: 6466),
+            using: tlsParams
+        )
+
+        connection = newConnection
+
+        newConnection.stateUpdateHandler = {
+            [weak self, weak newConnection] state in
+
+            guard let self = self,
+                  let newConnection = newConnection,
+                  self.connection === newConnection else {
+                return
+            }
+
+            self.handleConnectionState(state)
+        }
+
+        logger?.infoLog(logPrefix + "Starting connection")
+
+        newConnection.start(queue: remoteQueue)
     }
-    
+
     public func disconnect() {
-        logger?.infoLog(logPrefix + "disconnect")
-        connection?.stateUpdateHandler = nil
-        connection?.cancel()
+        remoteQueue.async { [self] in
+            closeConnection()
+            remoteState = .idle
+        }
+    }
+
+    private func closeConnection() {
+        let oldConnection = connection
         connection = nil
+
+        oldConnection?.stateUpdateHandler = nil
+        oldConnection?.cancel()
+
+        frameDecoder.reset()
+        secondConfigurationResponse = SecondConfigurationResponse()
     }
-    
+
+    private func fail(_ error: AndroidTVRemoteControlError) {
+        closeConnection()
+        remoteState = .error(error)
+    }
+
+    // MARK: - Sending
+
     public func send(_ request: RequestDataProtocol) {
-        send(Data(Encoder.encodeVarint(UInt(request.data.count))), request.data)
+        let payload = request.data
+
+        var frame = Data(
+            Encoder.encodeVarint(UInt(payload.count))
+        )
+
+        frame.append(payload)
+
+        send(frame)
     }
-    
+
     public func send(_ data: Data, _ nextData: Data? = nil) {
-        logger?.debugLog(logPrefix + "Sending data: \(Array(data))")
-        connection?.send(content: data, completion: .contentProcessed({ [weak self] (error) in
-            guard let `self` = self else {
-                return
-            }
-            
-            if let error = error {
-                self.remoteState = .error(.sendDataError(error))
-                self.disconnect()
-                return
-            }
-            
-            self.logger?.debugLog(self.logPrefix + "Success sent")
-            if let nextMessage = nextData {
-                self.send(nextMessage)
-            }
-        }))
+        var frame = data
+
+        if let nextData = nextData {
+            frame.append(nextData)
+        }
+
+        let outgoingData = frame
+
+        remoteQueue.async { [weak self] in
+            self?.sendFrame(outgoingData)
+        }
     }
-    
+
+    private func sendFrame(_ frame: Data) {
+
+        guard let currentConnection = connection else {
+            return
+        }
+
+        currentConnection.send(
+            content: frame,
+            completion: .contentProcessed({
+                [weak self, weak currentConnection] error in
+
+                guard let self = self,
+                      let currentConnection = currentConnection,
+                      self.connection === currentConnection else {
+                    return
+                }
+
+                if let error = error {
+                    self.fail(.sendDataError(error))
+                    return
+                }
+
+                self.logger?.debugLog(
+                    self.logPrefix + "Message sent successfully"
+                )
+            })
+        )
+    }
+
+    private func sendRequest(_ request: RequestDataProtocol) {
+        let payload = request.data
+
+        var frame = Data(
+            Encoder.encodeVarint(UInt(payload.count))
+        )
+
+        frame.append(payload)
+
+        sendFrame(frame)
+    }
+
+    // MARK: - Connection state
+
     private func handleConnectionState(_ state: NWConnection.State) {
         switch state {
+
         case .setup:
             remoteState = .connectionSetUp
+
         case .waiting(let error):
-            remoteState = .error(.connectionWaitingError(error))
-            disconnect()
+            fail(.connectionWaitingError(error))
+
         case .preparing:
             remoteState = .connectionPrepairing
+
         case .ready:
             remoteState = .connected
             receive()
+
         case .failed(let error):
-            remoteState = .error(.connectionFailed(error))
-            disconnect()
+            fail(.connectionFailed(error))
+
         case .cancelled:
-            remoteState = .error(.connectionCanceled)
-            disconnect()
+            fail(.connectionCanceled)
+
         default:
             break
         }
     }
-    
+
+    // MARK: - Receiving
+
     private func receive() {
-        connection?.receive(minimumIncompleteLength: 1, maximumLength: 512) { [weak self] (data, context, isComplete, error) in
-            guard let `self` = self else { return }
-            
-            self.receiveQueue.async {
-                self.receiveData?(data, error)
+
+        guard let currentConnection = connection else {
+            return
+        }
+
+        currentConnection.receive(
+            minimumIncompleteLength: 1,
+            maximumLength: 4096
+        ) { [weak self, weak currentConnection] data, _, isComplete, error in
+
+            guard let self = self,
+                  let currentConnection = currentConnection,
+                  self.connection === currentConnection else {
+                return
             }
-            
+
+            self.receiveQueue.async { [weak self] in
+                self?.receiveData?(data, error)
+            }
+
             if let error = error {
-                remoteState = .error(.receiveDataError(error))
+                self.fail(.receiveDataError(error))
                 return
             }
-            
-            guard let data = data, !data.isEmpty, isComplete == false else {
-                self.logger?.infoLog(self.logPrefix + "Empty or completion data received")
-                self.receive()
+
+            if let data = data, !data.isEmpty {
+
+                do {
+                    let frames = try self.frameDecoder.append(data)
+
+                    for frame in frames {
+                        self.handleFrame(frame)
+
+                        guard self.connection === currentConnection else {
+                            return
+                        }
+                    }
+
+                } catch {
+                    self.fail(.receiveDataError(error))
+                    return
+                }
+            }
+
+            if isComplete {
+
+                let message = self.frameDecoder.hasPendingData
+                    ? "Connection closed with an incomplete message"
+                    : "Connection closed by remote device"
+
+                let error = NSError(
+                    domain: "RemoteManager",
+                    code: 2,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: message
+                    ]
+                )
+
+                self.fail(.receiveDataError(error))
                 return
             }
-            
-            self.data.append(data)
-            self.handleData()
+
+            self.receive()
         }
     }
-    
-    private func handleData() {
-        logger?.debugLog(logPrefix + "handle: \(Array(data))")
-        if handlePing() {
-            receive()
+
+    // MARK: - Frame processing
+
+    private func handleFrame(_ frame: Data) {
+
+        if handlePing(frame) {
             return
         }
-        
+
         switch remoteState {
+
         case .connected:
-            guard let configMessage = CommandNetwork.AndroidTVConfigurationMessage(data) else {
-                logger?.debugLog(logPrefix + "it's not configuration message")
-                receive()
+
+            guard let configMessage =
+                CommandNetwork.AndroidTVConfigurationMessage(frame) else {
                 return
             }
-            
-            data.removeAll()
-            remoteState = .fisrtConfigMessageReceived(configMessage.deviceInfo)
-            
-            secondConfigurationResponse.modelName = configMessage.deviceInfo.model
-            
-            logger?.debugLog(logPrefix + "Sending first configuration request")
-            send(CommandNetwork.FirstConfigurationRequest(deviceInfo: deviceInfo))
+
+            remoteState = .fisrtConfigMessageReceived(
+                configMessage.deviceInfo
+            )
+
+            secondConfigurationResponse.modelName =
+                configMessage.deviceInfo.model
+
+            sendRequest(
+                CommandNetwork.FirstConfigurationRequest(
+                    deviceInfo: deviceInfo
+                )
+            )
+
             remoteState = .firstConfigSent
-            receive()
-            
+
         case .firstConfigSent:
-            guard CommandNetwork.FirstConfigurationResponse(data: data).isSuccess else {
-                logger?.debugLog(logPrefix + "it's not first configuration response")
-                receive()
+
+            guard CommandNetwork.FirstConfigurationResponse(
+                data: frame
+            ).isSuccess else {
                 return
             }
-            
-            logger?.debugLog(logPrefix + "first configuration response was received")
-            data.removeAll()
-            logger?.debugLog(logPrefix + "Sending second configuration request")
-            send(CommandNetwork.SecondConfigurationRequest())
+
+            sendRequest(
+                CommandNetwork.SecondConfigurationRequest()
+            )
+
             remoteState = .secondConfigSent
-            receive()
-            
+
         case .secondConfigSent:
-            guard secondConfigurationResponse.parse(data) else {
-                logger?.debugLog(logPrefix + "it's not second configuration response")
-                receive()
+
+            guard secondConfigurationResponse.parse(frame) else {
                 return
             }
-            
-            if secondConfigurationResponse.currentAppPart {
-                logger?.debugLog(logPrefix + "second configuration response CURRENT APP - OK")
-            }
-            
-            if secondConfigurationResponse.powerPart {
-                logger?.debugLog(logPrefix + "second configuration response POWER - OK")
-            }
-            
-            if secondConfigurationResponse.volumeLevelPart {
-                logger?.debugLog(logPrefix + "second configuration response VOLUME LEVEL - OK")
-            }
-            
-            data.removeAll()
+
             guard secondConfigurationResponse.readyFullResponse else {
-                receive()
                 return
             }
-            
-            remoteState = .paired(runningApp: secondConfigurationResponse.runAppName)
-            receive()
+
+            remoteState = .paired(
+                runningApp: secondConfigurationResponse.runAppName
+            )
+
         default:
-            logger?.debugLog(logPrefix + "unrecognized data")
-            if VolumeLevel(data) != nil {
-                data.removeAll()
-            }
-            receive()
-            return
+
+            // Unknown complete frames are safely discarded.
+            break
         }
     }
-    
-    private func handlePing() -> Bool {
-        guard let ping = CommandNetwork.Ping.extract(from: data) else {
+
+    // MARK: - Keep alive
+
+    private func handlePing(_ frame: Data) -> Bool {
+
+        guard let ping = CommandNetwork.Ping(frame) else {
             return false
         }
-        
-        logger?.debugLog(logPrefix + "ping has bin handled")
-        data.removeAll()
+
         let pong = CommandNetwork.Pong(ping.val1)
-        logger?.debugLog(logPrefix + "sending pong")
-        send(pong.data)
+
+        sendFrame(pong.data)
+
         return true
     }
 }
 
 extension RemoteManager {
+
     public enum RemoteState {
         case idle
         case connectionSetUp
